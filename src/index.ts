@@ -60,7 +60,22 @@ async function start() {
   const txdb = new Map<string, Map<string, StagedTransaction>>();
   const providers = new Map<number, viem.PublicClient>();
 
-  const rdb: Redis | null = process.env.REDIS_URL ? new Redis(process.env.REDIS_URL) : null;
+  const rdb: Redis | null = process.env.REDIS_URL
+    ? new Redis(process.env.REDIS_URL, {
+        retryStrategy: (times: number) => {
+          if (times > 10) {
+            console.error('Redis retry limit exceeded, giving up');
+            return null;
+          }
+          const delay = Math.min(times * 200, 5000);
+          console.log(`Redis reconnecting in ${delay}ms... (attempt ${times})`);
+          return delay;
+        },
+        maxRetriesPerRequest: 3,
+        enableReadyCheck: true,
+        lazyConnect: false,
+      })
+    : null;
 
   if (rdb) {
     rdb.on('ready', () => {
@@ -72,8 +87,11 @@ async function start() {
     });
 
     rdb.on('close', () => {
-      console.error('persistence backend connection was closed');
-      process.exit(1);
+      console.warn('persistence backend connection was closed, will attempt reconnect...');
+    });
+
+    rdb.on('reconnecting', () => {
+      console.log('reconnecting to persistence backend...');
     });
   } else {
     console.log('warn: persistence is *NOT* enabled. To persist your safe transactions, please supply REDIS_URL.');
