@@ -356,14 +356,15 @@ async function start() {
       txdb.set(getSafeKey(chainId, safeAddress), txs);
 
       // save a copy on the (optional) persisted database
+      // Use synchronous write to ensure data is persisted before responding
       if (rdb) {
         const key = `safe-app-backend:${getSafeKey(chainId, safeAddress)}`;
-        rdb
-          .set(key, JSON.stringify(Array.from(txs.entries())))
-          .then(_.noop)
-          .catch((e: Error) => {
-            console.error('problem when persisting safe txdb', e);
-          });
+        try {
+          await rdb.set(key, JSON.stringify(Array.from(txs.entries())));
+        } catch (e: unknown) {
+          console.error('problem when persisting safe txdb', e);
+          return res.status(503).send('persistence temporarily unavailable, please retry');
+        }
       }
 
       res.send(_.sortBy(Array.from(txs.values()), (t: StagedTransaction) => t.txn._nonce));
@@ -399,13 +400,54 @@ async function start() {
     }
   });
 
-  app.listen(port, () => {
+  const server = app.listen(port, () => {
     console.log(`\n · status: running · version: ${packageJson.version} · port: ${port} ·\n`);
 
     if (providers.size > 0) {
       console.log('   - registered rpcs:', Array.from(providers.keys()).join(' '));
     }
   });
+
+  // Graceful shutdown handler - flush in-memory data to Redis before exit
+  async function gracefulShutdown(signal: string) {
+    console.log(`\n${signal} received. Starting graceful shutdown...`);
+
+    // Stop accepting new connections
+    server.close(() => {
+      console.log('HTTP server closed');
+    });
+
+    // Flush all in-memory data to Redis
+    if (rdb) {
+      console.log('Flushing in-memory data to Redis...');
+      const flushPromises: Promise<void>[] = [];
+
+      for (const [safeKey, transactions] of txdb.entries()) {
+        const key = `safe-app-backend:${safeKey}`;
+        flushPromises.push(
+          rdb
+            .set(key, JSON.stringify(Array.from(transactions.entries())))
+            .then(() => console.log(`  Flushed: ${safeKey} (${transactions.size} txns)`))
+            .catch((e) => console.error(`  Failed to flush ${safeKey}:`, e))
+        );
+      }
+
+      await Promise.allSettled(flushPromises);
+
+      try {
+        await rdb.quit();
+        console.log('Redis connection closed');
+      } catch (e) {
+        console.error('Error closing Redis connection:', e);
+      }
+    }
+
+    console.log('Graceful shutdown completed');
+    process.exit(0);
+  }
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 start()
